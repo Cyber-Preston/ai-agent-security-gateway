@@ -1,13 +1,26 @@
-from fastapi import FastAPI, HTTPException
+import time
+import httpx
+
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
+
 from app.providers.ollama import generate_response
 from app.security.engine import inspect_request
-import httpx
+from app.database.events import init_db, log_event, get_events
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="AI Agent Security Gateway",
     description="Security gateway for LLMs and AI agents",
-    version="0.2.0"
+    version="0.4.0",
+    lifespan=lifespan
 )
 
 
@@ -19,7 +32,7 @@ class ChatRequest(BaseModel):
 def root():
     return {
         "project": "AI Agent Security Gateway",
-        "version": "0.2.0",
+        "version": "0.4.0",
         "status": "online"
     }
 
@@ -29,15 +42,45 @@ def health_check():
     return {"status": "healthy"}
 
 
+def inspect_and_log(prompt, endpoint):
+
+    start = time.perf_counter()
+
+    result = inspect_request(prompt)
+
+    processing_ms = round(
+        (time.perf_counter() - start) * 1000,
+        3
+    )
+
+    event_id = log_event(
+        endpoint,
+        result,
+        processing_ms
+    )
+
+    result["event_id"] = event_id
+    result["processing_ms"] = processing_ms
+
+    return result
+
+
 @app.post("/v1/inspect")
 def inspect(request: ChatRequest):
-    return inspect_request(request.prompt)
+
+    return inspect_and_log(
+        request.prompt,
+        "/v1/inspect"
+    )
 
 
 @app.post("/v1/chat")
 async def chat(request: ChatRequest):
 
-    security_result = inspect_request(request.prompt)
+    security_result = inspect_and_log(
+        request.prompt,
+        "/v1/chat"
+    )
 
     if security_result["decision"] == "block":
         raise HTTPException(
@@ -62,3 +105,16 @@ async def chat(request: ChatRequest):
             status_code=502,
             detail="AI provider unavailable"
         )
+
+
+@app.get("/v1/events")
+def security_events(
+    limit: int = Query(default=100, ge=1, le=1000)
+):
+
+    events = get_events(limit)
+
+    return {
+        "count": len(events),
+        "events": events
+    }
