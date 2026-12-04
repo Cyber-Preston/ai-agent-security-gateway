@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.providers.ollama import generate_response
 from app.security.engine import inspect_request
 from app.database.events import init_db, log_event, get_events
+from app.security.output_scanner import inspect_output
 
 
 @asynccontextmanager
@@ -94,10 +95,44 @@ async def chat(request: ChatRequest):
     try:
         response = await generate_response(request.prompt)
 
+        start = time.perf_counter()
+
+        output_result = inspect_output(response)
+
+        processing_ms = round(
+            (time.perf_counter() - start) * 1000,
+            3
+        )
+
+        event_id = log_event(
+            "/v1/chat/output",
+            output_result,
+            processing_ms
+        )
+
+        safe_metadata = {
+            key: value
+            for key, value in output_result.items()
+            if key != "response"
+        }
+
+        safe_metadata["event_id"] = event_id
+        safe_metadata["processing_ms"] = processing_ms
+
+        if output_result["decision"] == "block":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": "AI response blocked by output security policy",
+                    "security": safe_metadata
+                }
+            )
+
         return {
             "model": "qwen3:4b",
             "security": security_result,
-            "response": response
+            "output_security": safe_metadata,
+            "response": output_result["response"]
         }
 
     except httpx.HTTPError:
